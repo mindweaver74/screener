@@ -27,3 +27,31 @@ The page loads `screen.json` when served over http(s); opened as a local file it
 2. GitHub: Settings > Pages > Source "Deploy from a branch", Branch `main`, folder `/docs`.
 3. Each time: `run_screen.bat`, then `publish.bat` (git add docs, commit, push). The page updates in about a minute.
 Notes: Pages sites are public even from a private repo on most plans, so anyone with the URL can read the results (the page has a noindex tag). Check the KB Securities Open API terms before publishing its data.
+
+## Trend marker (reference only)
+Each result gets "trend kept" when price > 20-day MA > 60-day MA and the 60-day MA is higher than 5 trading days ago. Fewer than 65 daily bars = "cannot judge". Trend-kept stocks are listed first, then by score. It is not part of the score and has not been validated as a signal. CSV column: "추세 유지(A)".
+
+## Daily chart (click a row)
+Click a result row to open its daily candle chart (volume, 20-day MA orange, 60-day MA purple). The chart data (about 260 daily bars per stock) is stored in `docs/screen.json`, so it is published to GitHub Pages together with the results.
+The chart library is TradingView Lightweight Charts 5.0.8 (Apache-2.0). `docs/lightweight-charts.js` and `docs/lightweight-charts.LICENSE.txt` must stay in the `docs` folder and be committed. The TradingView logo shown on the chart is the required attribution - do not turn it off.
+During market hours the last candle is a provisional value.
+
+## Condition 7 (close position) is score-only by default
+Close position >= 0.7 is no longer a required condition. Stocks below 0.7 stay in the list with a "close position short" badge and a low close-position score (0 points at 0.0, 10 points at 0.7, 20 points at 1.0), so they sink in the ranking. Run `py screener.py --strict-pos` to make it required again.
+During market hours, condition 6 (value >= 2x the 20-day average) compares today's cumulative value so far with full-day averages, so it is hard to pass before the close. Run after 15:40 for confirmed values.
+
+## Progress display
+While `run_screen.bat` runs, the console shows a progress bar with elapsed and remaining time for each step (Step 1/2 daily candles, Step 2/2 quotes and trade restrictions). The whole run takes a few minutes; do not close the window.
+The result page shows "loading" text until the data is ready, and "drawing the chart" while a chart opens.
+
+## If the page looks old after publishing
+GitHub Pages and browsers can keep an old `index.html` for about 10 minutes while `screen.json` is always fresh. If they differ, the page shows a notice at the top. Press Ctrl+F5 to reload.
+
+## Chart default
+Daily charts are open by default for every listed stock. Click a row to fold it, click again to open it.
+
+## Run on GitHub Actions (step 1: connection test)
+1. Repo Settings -> Secrets and variables -> Actions -> New repository secret. Add `KB_APP_KEY` and `KB_APP_SECRET`. Leave `KB_BASE_URL` out unless it differs from the default.
+2. Actions tab -> "KB connection test" -> Run workflow.
+3. Open the run log. The first step prints the runner IP, the second calls the KB server-date API. "OK: connection works." means GitHub can reach KB.
+The workflow has no schedule and commits nothing. Never put the key or secret in a file.

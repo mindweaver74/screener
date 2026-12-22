@@ -1,0 +1,30 @@
+# Step 1: manual connection test only (no schedule, no commit).
+# Run it from the Actions tab: "KB connection test" -> "Run workflow".
+name: KB connection test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show runner public IP (needed if KB requires IP registration)
+        run: curl -s --max-time 10 https://api.ipify.org || echo "could not get IP"
+
+      - name: Call KB server date API (SZQM0771)
+        env:
+          KB_APP_KEY: ${{ secrets.KB_APP_KEY }}
+          KB_APP_SECRET: ${{ secrets.KB_APP_SECRET }}
+          KB_BASE_URL: ${{ secrets.KB_BASE_URL }}
+        run: python test_connection.py
