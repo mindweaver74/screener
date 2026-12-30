@@ -55,3 +55,18 @@ Daily charts are open by default for every listed stock. Click a row to fold it,
 2. Actions tab -> "KB connection test" -> Run workflow.
 3. Open the run log. The first step prints the runner IP, the second calls the KB server-date API. "OK: connection works." means GitHub can reach KB.
 The workflow has no schedule and commits nothing. Never put the key or secret in a file.
+
+## Automatic runs on this PC (Task Scheduler)
+GitHub-hosted runners cannot reach the KB server (connection timed out), so the screener runs on this PC.
+1. Put `auto_run.bat`, `setup_schedule.bat`, `remove_schedule.bat` in the cloned repo folder (the one with `.git`).
+2. Double-click `setup_schedule.bat` once. It registers weekdays 11:00 and 14:50.
+3. Each run: screener -> git add docs -> commit -> push. Logs: `logs\auto_run.log`, `logs\last_screen.log`.
+4. To stop: run `remove_schedule.bat`.
+The PC must be on and logged in at those times. A run is skipped if the PC is off.
+
+## Condition review changes (2026-12-22)
+- Ranking no longer uses the score. Order: trend-kept first, then larger trading value. The score is shown as "reference score" only.
+- Multiple score: 2-4x = full points, above 4x loses points (overheating, an assumption). It no longer rewards bigger surges.
+- Intraday: the multiple is scaled by an assumed cumulative-volume profile (INTRADAY_PROFILE in screener.py, rough values, not measured). Hover the multiple (marked *) to see the raw value. `--no-adjust` turns it off. Below about 09:35 the scaling is not meaningful.
+- Condition 1 (300 eok) is still raw cumulative value, so it is stricter in the morning.
+- A notice at the top says the list is a watch list and is not validated as an entry signal.

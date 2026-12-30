@@ -27,6 +27,26 @@ MIN_PRICE = 1000             # condition 4
 MULT_MIN = 2.0               # condition 6
 POS_MIN = 0.7                # condition 7
 WINDOW = 20
+# Assumed cumulative share of a normal day's trading value by time (KRX regular session 09:00-15:30).
+# This is a rough assumption, NOT measured data. Used only to scale the intraday multiple (condition 6).
+INTRADAY_PROFILE = [(900, 0.0), (930, 0.18), (1000, 0.30), (1100, 0.43), (1200, 0.53), (1300, 0.62),
+                    (1400, 0.72), (1450, 0.84), (1520, 0.90), (1530, 1.0)]
+MIN_FRAC = 0.20              # do not scale by less than this (before about 09:35 the scaling is meaningless)
+
+
+def day_fraction(now):
+    t = now.hour * 100 + now.minute
+    mins = lambda hm: (hm // 100) * 60 + hm % 100
+    pts = INTRADAY_PROFILE
+    if t <= pts[0][0]:
+        return MIN_FRAC
+    if t >= pts[-1][0]:
+        return 1.0
+    for (t0, f0), (t1, f1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            fr = f0 + (mins(t) - mins(t0)) / float(mins(t1) - mins(t0)) * (f1 - f0)
+            return max(MIN_FRAC, fr)
+    return 1.0
 BARS = 260                   # candles requested (52-week high needs about 250)
 EXCLUDE_IS_ST = {"01": "관리종목", "02": "투자위험", "03": "투자경고", "04": "투자주의", "09": "거래정지"}   # codes confirmed by the KB API owner
 RESTRICT_KEYWORDS = ["정지", "정리", "관리", "경고", "위험", "주의", "환기", "불성실", "이상급등"]
@@ -97,6 +117,17 @@ def market_of(s):
     return None
 
 
+def progress(label, i, n, t0, code=""):
+    """one-line progress bar with elapsed and remaining time (ASCII only, safe for any console)"""
+    el = time.time() - t0
+    left = el / i * (n - i) if i else 0
+    k = int(20 * i / n) if n else 20
+    sys.stdout.write(("\r  %s [%s%s] %d/%d  elapsed %ds  left ~%ds  %s" % (label, "#" * k, "-" * (20 - k), i, n, el, left, code)).ljust(100))
+    if i >= n:
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
 def load_exclusions(path):
     out = {}
     if not os.path.exists(path):
@@ -140,7 +171,7 @@ def parse_candles(cs):
 
 
 # ---------------------------------------------------------------- metrics and score
-def compute(bars, price, scale, shares):
+def compute(bars, price, scale, shares, frac=1.0):
     """bars: ascending daily candles; the last one is the base day. price: current price (or the close)."""
     b = bars[-1]
     hi, lo, op = max(b["high"], price), min(b["low"], price), b["open"]
@@ -157,8 +188,14 @@ def compute(bars, price, scale, shares):
     ma20 = (sum(closes[-20:-1]) + price) / 20.0         # previous 19 closes + current price
     ret5 = (price / closes[-6] - 1.0) * 100.0 if len(closes) >= 6 and closes[-6] else None
     cap = price * shares if shares else None
-    m = {"price": price, "open": op, "high": hi, "low": lo, "chg": (price / prev_close - 1.0) * 100.0 if prev_close else None,
-         "value": value, "avg_value": avg_v, "mult": value / avg_v if avg_v else None, "pos": pos, "wick": wick,
+    # uptrend intact (None = cannot judge, fewer than 65 daily bars): price > MA20 > MA60 and MA60 higher than 5 trading days ago
+    trend_ok = None
+    if len(closes) >= 65:
+        ma60 = (sum(closes[-60:-1]) + price) / 60.0
+        ma60_5ago = sum(closes[-65:-5]) / 60.0
+        trend_ok = bool(price > ma20 > ma60 and ma60 > ma60_5ago)
+    m = {"trend_ok": trend_ok, "price": price, "open": op, "high": hi, "low": lo, "chg": (price / prev_close - 1.0) * 100.0 if prev_close else None,
+         "value": value, "avg_value": avg_v, "mult": value / frac / avg_v if avg_v else None, "mult_raw": value / avg_v if avg_v else None, "pos": pos, "wick": wick,
          "cap": cap, "turn": (value / cap * 100.0) if cap else None, "ma20": ma20, "above_ma20": price > ma20, "ret5": ret5,
          "bull": price > op, "drawdown": (hi - price) / hi * 100.0 if hi else None, "vol_mult": (b["vlm"] / avg_q) if avg_q else None,
          "med_mult": value / med_v if med_v else None, "near_threshold": None}
@@ -184,8 +221,8 @@ def lin(x, x0, y0, x1, y1):
 
 def score(m):
     s = {}
-    s["mult"] = lin(m["mult"], 2.0, 10.0, 10.0, 25.0)
-    p = lin(m["pos"], 0.7, 10.0, 1.0, 20.0)
+    s["mult"] = 25.0 if m["mult"] <= 4.0 else lin(m["mult"], 4.0, 25.0, 10.0, 10.0)   # overheating: more than 4x loses points (assumption)
+    p = lin(m["pos"], 0.7, 10.0, 1.0, 20.0) if m["pos"] >= 0.7 else max(0.0, m["pos"]) / 0.7 * 10.0     # below 0.7: 0 point at 0.0 up to 10 at 0.7
     if m["wick"] > 0.30:
         p = max(0.0, p - 5.0)
     s["pos"] = p
@@ -230,6 +267,8 @@ def main():
     ap.add_argument("--cap-min", type=float, default=1000.0, help="market cap minimum in eok won (adjustable 500-3000)")
     ap.add_argument("--rank-count", type=int, default=400)
     ap.add_argument("--show", type=int, default=10)
+    ap.add_argument("--strict-pos", action="store_true", help="make condition 7 (close position >= 0.7) a required condition again (default: score only)")
+    ap.add_argument("--no-adjust", action="store_true", help="do not scale the intraday multiple by elapsed time (use raw cumulative value)")
     ap.add_argument("--now", default="", help="testing only: YYYYMMDDHHMM")
     a = ap.parse_args()
     cap_min = a.cap_min * EOK
@@ -268,8 +307,11 @@ def main():
     # candles for everyone first (condition 1 needs the KRX daily value)
     data = {}
     fails = 0
+    t_candle = time.time()
+    print("Step 1/2: daily candles for %d stocks (this takes a few minutes, do not close the window)" % len(pre))
     for i, r in enumerate(pre, 1):
         code = r["code"]
+        progress("candles", i - 1, len(pre), t_candle, code)
         try:
             chart = None
             for m in ("0", "1"):
@@ -284,12 +326,11 @@ def main():
         except kb.ApiError as e:
             fails += 1
             data[code] = {"bars": [], "error": str(e)}
-            print("  %s candles failed: %s" % (code, e))
+            print("\n  %s candles failed: %s" % (code, e))
             if fails >= 5:
                 print("ERROR: 5 consecutive failures. Check the connection / CALL_INTERVAL.")
                 return 1
-        if i % 20 == 0:
-            print("  candles %d/%d" % (i, len(pre)), flush=True)
+    progress("candles", len(pre), len(pre), t_candle, "done")
     ratios = [b["vlm"] * b["close"] / b["value"] for d in data.values() for b in d["bars"][-5:] if b["value"] and b["vlm"] and b["close"]]
     scale = pow10_scale(ratios)
     last_dts = [d["bars"][-1]["dt"] for d in data.values() if d["bars"]]
@@ -307,17 +348,23 @@ def main():
         if now.weekday() < 5 and 900 <= hhmm < 1540:
             notes.append("오늘(%s) 봉이 아직 없어 직전 거래일(%s) 기준으로 계산했습니다." % (today, base_dt))
 
+    frac = day_fraction(now) if (phase == "intraday" and not a.no_adjust) else 1.0
+    adj = frac if frac < 1.0 else None
     # stage evaluation, stop at the first failing stage
     stages = ["1. 거래대금(KRX 일봉) 300억 이상", "시장 확인: 코스피·코스닥 (코넥스·OTC 제외)", "2. 시가총액 %s억 이상" % ("{:,.0f}".format(a.cap_min)),
               "3. 최근 거래일 20일 이상(신규상장 제외)", "4. 주가 1,000원 이상", "5. 제외 종목(관리·거래정지·시장경보·스팩·우선주 등)",
-              "6. 거래대금 20일 평균의 2배 이상", "7. 종가 위치 0.7 이상"]
+              "6. 거래대금 20일 평균의 2배 이상" + (((" (장중: 경과 시간 비율 %d%%로 환산)" % round(frac * 100)) if adj else " (장중: 당일 누적 기준이라 낮게 나옴)") if phase == "intraday" else ""),
+              "7. 종가 위치 0.7 이상" if a.strict_pos else "7. 종가 위치 0.7 이상 → 필수 아님(점수 20점에 반영, 미달 종목은 표시)"]
     cnt = [0] * len(stages)
     pool = []                      # stocks that passed stages 1-5 (for relaxation)
     final = []
     unconfirmed = {"cap": 0, "restriction": 0, "h52": 0}
     clamp = 0
+    t_detail = time.time()
+    print("Step 2/2: quotes and trade restrictions")
     for i, r in enumerate(pre, 1):
         code, name = r["code"], r["name"]
+        progress("details", i - 1, len(pre), t_detail, code)
         bars = [b for b in data[code]["bars"] if b["dt"] <= today]
         if not bars or bars[-1]["dt"] != base_dt or bars[-1]["value"] * scale < MIN_VALUE:
             continue
@@ -325,7 +372,7 @@ def main():
         try:
             q = kb.body_of(kb.call("ivu10140", {"excg_clsf": kb.EXCG_CLSF, "shrt_cd": code}))
         except kb.ApiError as e:
-            print("  quote failed %s: %s" % (code, e))
+            print("\n  quote failed %s: %s" % (code, e))
             continue
         time.sleep(kb.CALL_INTERVAL)
         mk = market_of(q.get("mkt_clsf_nm"))
@@ -376,7 +423,8 @@ def main():
         if why is not None:
             continue
         cnt[5] += 1
-        m = compute(bars, min(max(price, 0.0), 1e12), scale, shares)
+        m = compute(bars, min(max(price, 0.0), 1e12), scale, shares, frac)
+        m["bars_all"] = bars
         if live and phase == "intraday" and not (bars[-1]["low"] <= live <= bars[-1]["high"]):
             clamp += 1
         # 52-week high sanity: price above every high of the window (including today's) is a data problem
@@ -389,16 +437,22 @@ def main():
             m["h52_note"] = ""
         m.update({"code": code, "name": name, "market": mk, "status": status.strip() or "이상 없음(조회 기준)", "restriction_unconfirmed": status == "확인불가"})
         pool.append(m)
+    progress("details", len(pre), len(pre), t_detail, "done")
     # remaining stages on the pool
     s6 = [m for m in pool if m["mult"] is not None and m["mult"] >= MULT_MIN]
     cnt[6] = len(s6)
     s7 = [m for m in s6 if m["pos"] >= POS_MIN]
-    cnt[7] = len(s7)
-    final = s7
+    final = s7 if a.strict_pos else s6
+    cnt[7] = len(final)
+    for m in s6:
+        m["pos_ok"] = m["pos"] >= POS_MIN
+    pos_low = len(s6) - len(s7)
+    if not a.strict_pos and pos_low:
+        notes.append("종가 위치가 0.7 미만인 종목 %d개는 필수 조건에서 제외하고 점수로만 반영했습니다(이름 옆 '종가 위치 미달' 표시). 필수로 되돌리려면 --strict-pos로 실행하세요." % pos_low)
     for m in final:
         m["score"] = score(m)
         m["weak"] = weakest(m["score"])
-    final.sort(key=lambda m: (-m["score"]["total"], -m["mult"]))
+    final.sort(key=lambda m: (0 if m["trend_ok"] else 1, -m["value"]))
     funnel += list(zip(stages, cnt))
 
     relax = None
@@ -411,18 +465,20 @@ def main():
             prev = n_
         worst = max(drops)[1] if drops else None
         alt = {}
-        for key, (pm, qm) in {"종가 위치 0.6 이상": (MULT_MIN, 0.6), "거래대금 배수 1.5배 이상": (1.5, POS_MIN), "두 가지 모두 완화": (1.5, 0.6)}.items():
+        alts = {"종가 위치 0.6 이상": (MULT_MIN, 0.6), "거래대금 배수 1.5배 이상": (1.5, POS_MIN), "두 가지 모두 완화": (1.5, 0.6)} if a.strict_pos else {"거래대금 배수 1.5배 이상": (1.5, 0.0)}
+        for key, (pm, qm) in alts.items():
             sel = [m for m in pool if m["mult"] is not None and m["mult"] >= pm and m["pos"] >= qm and m not in final]
             for m in sel:
                 m.setdefault("score", score(m))
             alt[key] = [{"name": m["name"], "code": m["code"], "mult": m["mult"], "pos": m["pos"], "total": score(m)["total"]} for m in sorted(sel, key=lambda m: -score(m)["total"])[:10]]
         relax = {"worst": worst, "alt": alt}
 
+    notes.insert(0, "관찰 목록입니다. 이 조건과 점수가 수익으로 이어진다는 검증이 없습니다(비슷한 조건의 과거 시험에서 우위가 확인되지 않았습니다). 진입 전에 손실 한도와 비중을 따로 정하세요.")
     phase_text = {"intraday": "장중 잠정치", "final": "마감 후 확정치", "prev": "직전 거래일 확정치"}[phase]
     meta = {"generated": now.strftime("%Y-%m-%d %H:%M"), "base_dt": "%s-%s-%s" % (base_dt[:4], base_dt[4:6], base_dt[6:]), "phase": phase, "phase_text": phase_text,
-            "cap_min_eok": a.cap_min, "scale": scale, "universe": len(ranking), "show": a.show, "clamp": clamp}
+            "cap_min_eok": a.cap_min, "adj_frac": adj, "scale": scale, "universe": len(ranking), "show": a.show, "clamp": clamp}
     if phase == "intraday":
-        notes.append("장중 잠정치입니다. 조회할 때마다 값이 달라질 수 있고, 당일 거래대금이 하루 전체가 아니라 그 시점까지의 누적이라 배수가 낮게 나옵니다. 마감(15:40) 후 재확인을 권합니다.")
+        notes.append("장중 잠정치입니다. 조회할 때마다 값이 달라질 수 있습니다. 거래대금 배수는 평소 하루의 시간대별 누적 비중(가정치, 실측 아님)으로 환산한 값입니다(배수에 마우스를 올리면 환산 전 값). 마감(15:40) 후 재확인을 권합니다." if adj else "장중 잠정치입니다. 조회할 때마다 값이 달라질 수 있고, 당일 거래대금이 하루 전체가 아니라 그 시점까지의 누적이라 배수가 낮게 나옵니다. 마감(15:40) 후 재확인을 권합니다.")
     if phase == "prev":
         notes.append("기준일은 직전 거래일(%s)이며 확정치입니다." % meta["base_dt"])
     if clamp:
@@ -444,24 +500,25 @@ def main():
     def row_out(m, rank=None):
         sc = m.get("score") or score(m)
         return {"rank": rank, "name": m["name"], "code": m["code"], "market": m["market"], "price": m["price"], "chg": m["chg"],
-                "value_eok": m["value"] / EOK, "mult": m["mult"], "pos": m["pos"], "cap_eok": (m["cap"] / EOK) if m["cap"] else None,
+                "value_eok": m["value"] / EOK, "mult": m["mult"], "mult_raw": m.get("mult_raw"), "pos": m["pos"], "cap_eok": (m["cap"] / EOK) if m["cap"] else None,
                 "total": sc["total"], "s_mult": sc["mult"], "s_pos": sc["pos"], "s_chg": sc["chg"], "s_turn": sc["turn"], "s_trend": sc["trend"],
                 "bull": m["bull"], "drawdown": m["drawdown"], "wick": m["wick"] * 100.0, "vol_mult": m["vol_mult"], "med_mult": m["med_mult"],
                 "from_h52": m["from_h52"], "h52_note": m.get("h52_note", ""), "ret5": m["ret5"], "above_ma20": m["above_ma20"],
-                "turn": m["turn"], "near": bool(m["near_threshold"]), "status": m["status"], "weak": m.get("weak", weakest(sc))}
+                "turn": m["turn"], "trend_ok": m["trend_ok"], "pos_ok": m.get("pos_ok", True),
+                "candles": [[b["dt"], b["open"], b["high"], b["low"], b["close"], b["vlm"]] for b in m["bars_all"][-BARS:]], "near": bool(m["near_threshold"]), "status": m["status"], "weak": m.get("weak", weakest(sc))}
     out_rows = [row_out(m, i + 1) for i, m in enumerate(final)]
     payload = {"meta": meta, "funnel": funnel, "rows": out_rows, "relax": relax, "notes": notes, "not_checked": not_checked}
     with open(os.path.join(OUT_DIR, "screen_result.csv"), "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["순위", "종목명", "코드", "시장", "현재가", "등락률(%)", "거래대금(억)", "거래대금 배수", "종가 위치", "시가총액(억)", "총점",
+        w.writerow(["순위", "종목명", "코드", "시장", "현재가", "등락률(%)", "거래대금(억)", "거래대금 배수", "종가 위치", "시가총액(억)", "참고점수",
                     "점수:배수", "점수:종가위치", "점수:등락률", "점수:회전율", "점수:추세", "양봉", "고가 대비 낙폭(%)", "윗꼬리(%)", "거래량 배수",
-                    "20일 거래대금 중앙값 대비", "52주 고점 대비(%)", "52주 비고", "5일 상승률(%)", "20일선 위", "회전율(%)", "경계값(2.0~2.1배)", "상태"])
+                    "20일 거래대금 중앙값 대비", "52주 고점 대비(%)", "52주 비고", "5일 상승률(%)", "20일선 위", "회전율(%)", "종가 위치 0.7 이상", "추세 유지(A)", "경계값(2.0~2.1배)", "상태"])
         def n(v, d=2):
             return "확인불가" if v is None else round(v, d)
         for r in out_rows:
             w.writerow([r["rank"], r["name"], r["code"], r["market"], r["price"], n(r["chg"]), n(r["value_eok"], 1), n(r["mult"]), n(r["pos"]), n(r["cap_eok"], 0), r["total"],
                         r["s_mult"], r["s_pos"], r["s_chg"], r["s_turn"], r["s_trend"], "Y" if r["bull"] else "N", n(r["drawdown"]), n(r["wick"], 1), n(r["vol_mult"]),
-                        n(r["med_mult"]), n(r["from_h52"]), r["h52_note"], n(r["ret5"]), "Y" if r["above_ma20"] else "N", n(r["turn"]), "Y" if r["near"] else "", r["status"]])
+                        n(r["med_mult"]), n(r["from_h52"]), r["h52_note"], n(r["ret5"]), "Y" if r["above_ma20"] else "N", n(r["turn"]), "Y" if r["pos_ok"] else "N", {True: "유지", False: "아님", None: "판단불가"}[r["trend_ok"]], "Y" if r["near"] else "", r["status"]])
     js = json.dumps(payload, ensure_ascii=False)
     with open(os.path.join(DOCS_DIR, "screen.json"), "w", encoding="utf-8") as f:
         f.write(js)
@@ -489,59 +546,82 @@ HTML = r'''<!doctype html>
 .note.warn{border-left-color:var(--warn);background:var(--warnbg)}
 table{width:100%;border-collapse:collapse;font-size:13.5px}th,td{padding:8px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 th{font-size:12px;color:var(--sub);font-weight:600}th:nth-child(-n+2),td:nth-child(-n+2){text-align:left}.scroll{overflow-x:auto}
-.pos{color:var(--no)}.neg{color:#3b6fe0}.badge{display:inline-block;padding:0 8px;border-radius:999px;border:1px dashed var(--warn);color:var(--warn);font-size:12px}
+.pos{color:var(--no)}.neg{color:#3b6fe0}.badge.tr{border-style:solid;border-color:var(--no);color:var(--no)}.badge.nj{border-style:dotted;color:#888;border-color:#888}.badge{display:inline-block;padding:0 8px;border-radius:999px;border:1px dashed var(--warn);color:var(--warn);font-size:12px}
 .btn{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:6px 14px;font-size:13px;cursor:pointer}
 .fun td:last-child{font-weight:700}.fun td{text-align:left;white-space:normal}.fun td:last-child{text-align:right;white-space:nowrap}
 ul{margin:6px 0 0;padding-left:18px;font-size:13.5px}.empty{padding:26px;text-align:center;color:var(--sub)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.mini{border:1px solid var(--line);border-radius:10px;padding:8px 11px;font-size:13px}
+.cwrap{position:sticky;left:0;width:min(calc(100vw - 64px),1040px)}.cbox{height:340px;margin:2px 0 6px}.cbox.ph{display:flex;align-items:center;justify-content:center;color:var(--sub);font-size:14px}.cbox.ph::before{content:'';width:16px;height:16px;margin-right:10px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:sp .8s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}.crow td{padding:6px 4px;text-align:left!important;white-space:normal!important}tr.clk{cursor:pointer}tr.clk:hover td{background:rgba(127,127,127,.08)}
 </style></head><body><div class="wrap">
-<h1>종목 스크리닝 결과</h1><div class="sub" id="meta"></div><div id="notes"></div>
+<h1>종목 스크리닝 결과</h1><div class="sub" id="meta">결과를 불러오는 중…</div><div id="notes"></div>
 <div class="card"><h2>필터 단계별 통과 종목 수 (누적)</h2><table class="fun" id="fun"></table></div>
 <div class="card" id="relax" hidden></div>
 <div class="card"><h2>전체 결과표 <span class="sub" id="cnt"></span></h2><div class="scroll"><table id="tbl"><thead><tr>
-<th>순위</th><th>종목(코드)</th><th>시장</th><th>현재가</th><th>등락률</th><th>거래대금(억)</th><th>배수</th><th>종가 위치</th><th>시가총액(억)</th><th>총점</th></tr></thead><tbody id="tb"></tbody></table></div>
+<th>순위</th><th>종목(코드)</th><th>시장</th><th>현재가</th><th>등락률</th><th>거래대금(억)</th><th>배수</th><th>종가 위치</th><th>시가총액(억)</th><th>참고점수</th></tr></thead><tbody id="tb"></tbody></table></div>
 <div style="margin-top:10px"><button class="btn" id="more" hidden></button></div><div class="empty" id="empty" hidden>모든 필수 조건을 통과한 종목이 없습니다.</div></div>
-<div class="card" id="topc" hidden><h2>상위 1~5위 항목별 점수</h2><div class="scroll"><table id="top"><thead><tr><th>순위</th><th>종목</th><th>배수(25)</th><th>종가 위치(20)</th><th>등락률(20)</th><th>회전율(15)</th><th>추세(20)</th><th>총점</th><th style="text-align:left">약한 항목</th></tr></thead><tbody id="tt"></tbody></table></div></div>
+<div class="card" id="topc" hidden><h2>상위 5개 항목별 참고 점수</h2><div class="scroll"><table id="top"><thead><tr><th>순위</th><th>종목</th><th>배수(25)</th><th>종가 위치(20)</th><th>등락률(20)</th><th>회전율(15)</th><th>추세(20)</th><th>참고점수</th><th style="text-align:left">약한 항목</th></tr></thead><tbody id="tt"></tbody></table></div></div>
 <div class="card" id="extc" hidden><h2>추가 확인 항목 (필터링하지 않고 표시만)</h2><div class="scroll"><table id="ext"><thead><tr><th>종목</th><th>양봉</th><th>고가 대비 낙폭</th><th>윗꼬리</th><th>거래량 배수</th><th>20일 중앙값 대비</th><th>52주 고점 대비</th><th>5일 상승률</th><th>20일선 위</th><th>회전율</th><th>비고</th></tr></thead><tbody id="et"></tbody></table></div></div>
 <div class="card"><h2>점수식과 기준 요약</h2><ul id="rules"></ul></div>
 <div class="card"><h2>확인하지 못한 부분</h2><ul id="nc"></ul></div>
 <p class="sub">객관적 조건 충족 여부만 표시하며 매수·매도 권유가 아닙니다. 과거 시험에서 이 계열 조건(거래대금 급증)은 같은 날 평균 대비 우위가 확인되지 않았습니다.</p>
 </div>
+<script src="lightweight-charts.js"></script>
 <script>
 var EMBED=__DATA__;
-function render(D){
+function render(D,stale){
 function $(i){return document.getElementById(i)}
 function f(x,d,s){if(x==null)return '확인불가';var v=Number(x).toFixed(d==null?2:d);return (s&&x>0?'+':'')+v}
 function td(tr,t,c){var e=document.createElement('td');e.textContent=t;if(c)e.className=c;tr.appendChild(e);return e}
 function th(tr,t){var e=document.createElement('th');e.textContent=t;tr.appendChild(e)}
 var M=D.meta;
 $('meta').textContent='기준: '+M.base_dt+' · '+M.phase_text+' · 조회 시각 '+M.generated+' · 시가총액 기준 '+M.cap_min_eok.toLocaleString('ko-KR')+'억 이상';
+if(stale){var sd=document.createElement('div');sd.className='note warn';sd.textContent='이 화면(HTML)이 최신 결과보다 오래된 캐시일 수 있습니다. Ctrl+F5로 새로고침하세요.';$('notes').appendChild(sd)}
 D.notes.forEach(function(t){var d=document.createElement('div');d.className='note warn';d.textContent=t;$('notes').appendChild(d)});
 D.funnel.forEach(function(r){var tr=document.createElement('tr');td(tr,r[0]);td(tr,String(r[1]));$('fun').appendChild(tr)});
 var rows=D.rows,shown=M.show;
-function fmtRow(tr,r){td(tr,String(r.rank));var n=td(tr,r.name+' ('+r.code+')');if(r.near){var b=document.createElement('span');b.className='badge';b.textContent='경계값';b.style.marginLeft='6px';n.appendChild(b)}
-td(tr,r.market);td(tr,Number(r.price).toLocaleString('ko-KR'));td(tr,f(r.chg,2,true)+'%',r.chg>0?'pos':(r.chg<0?'neg':''));td(tr,r.value_eok==null?'확인불가':Number(r.value_eok).toLocaleString('ko-KR',{maximumFractionDigits:0}));td(tr,f(r.mult,2)+'배');td(tr,f(r.pos,2));td(tr,r.cap_eok==null?'확인불가':Number(r.cap_eok).toLocaleString('ko-KR',{maximumFractionDigits:0}));td(tr,f(r.total,1))}
-function draw(){var tb=$('tb');tb.textContent='';rows.slice(0,shown).forEach(function(r){var tr=document.createElement('tr');fmtRow(tr,r);tb.appendChild(tr)});
-$('cnt').textContent='(통과 '+rows.length+'개, 총점 순 · 동점이면 배수가 큰 쪽 먼저)';$('empty').hidden=rows.length>0;
+function maLine(c,n){var o=[],s=0;for(var i=0;i<c.length;i++){s+=c[i].close;if(i>=n)s-=c[i-n].close;if(i>=n-1)o.push({time:c[i].time,value:s/n})}return o}
+function drawChart(box,r){
+if(!r.candles||!r.candles.length||!window.LightweightCharts){box.textContent='차트를 표시할 수 없습니다 (일봉 데이터 또는 차트 라이브러리 없음).';box.style.height='auto';return}
+var L=window.LightweightCharts,st=getComputedStyle(document.documentElement),line=(st.getPropertyValue('--line')||'#ddd').trim(),ink=getComputedStyle(document.body).color;
+var c=r.candles.map(function(x){var d=x[0];return {time:d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6,8),open:x[1],high:x[2],low:x[3],close:x[4],vol:x[5]}});
+var ch=L.createChart(box,{autoSize:true,layout:{background:{type:'solid',color:'transparent'},textColor:ink},grid:{vertLines:{color:line},horzLines:{color:line}},rightPriceScale:{borderColor:line},timeScale:{borderColor:line}});
+var cd=ch.addSeries(L.CandlestickSeries,{upColor:'#e5484d',borderUpColor:'#e5484d',wickUpColor:'#e5484d',downColor:'#3b6fe0',borderDownColor:'#3b6fe0',wickDownColor:'#3b6fe0'});
+cd.setData(c.map(function(x){return {time:x.time,open:x.open,high:x.high,low:x.low,close:x.close}}));
+cd.priceScale().applyOptions({scaleMargins:{top:0.06,bottom:0.28}});
+ch.addSeries(L.LineSeries,{color:'#f5a524',lineWidth:1,priceLineVisible:false,lastValueVisible:false}).setData(maLine(c,20));
+ch.addSeries(L.LineSeries,{color:'#8b5cf6',lineWidth:1,priceLineVisible:false,lastValueVisible:false}).setData(maLine(c,60));
+var v=ch.addSeries(L.HistogramSeries,{priceFormat:{type:'volume'},priceScaleId:'',priceLineVisible:false,lastValueVisible:false});
+v.priceScale().applyOptions({scaleMargins:{top:0.78,bottom:0}});
+v.setData(c.map(function(x){return {time:x.time,value:x.vol,color:x.close>=x.open?'rgba(229,72,77,.45)':'rgba(59,111,224,.45)'}}));
+var n=c.length;ch.timeScale().setVisibleLogicalRange({from:Math.max(0,n-130),to:n+3})}
+function fmtRow(tr,r){tr.className='clk';td(tr,String(r.rank));var n=td(tr,r.name+' ('+r.code+')');if(r.near){var b=document.createElement('span');b.className='badge';b.textContent='경계값';b.style.marginLeft='6px';n.appendChild(b)}
+if(r.pos_ok===false){var q=document.createElement('span');q.className='badge nj';q.textContent='종가 위치 미달';q.style.marginLeft='6px';n.appendChild(q)}
+if(r.trend_ok!==false){var t=document.createElement('span');t.className='badge '+(r.trend_ok?'tr':'nj');t.textContent=r.trend_ok?'추세 유지':'추세 판단불가';t.style.marginLeft='6px';n.appendChild(t)}
+td(tr,r.market);td(tr,Number(r.price).toLocaleString('ko-KR'));td(tr,f(r.chg,2,true)+'%',r.chg>0?'pos':(r.chg<0?'neg':''));td(tr,r.value_eok==null?'확인불가':Number(r.value_eok).toLocaleString('ko-KR',{maximumFractionDigits:0}));var tm=td(tr,f(r.mult,2)+'배'+(M.adj_frac&&r.mult_raw!=null?'*':''));if(M.adj_frac&&r.mult_raw!=null)tm.title='환산 전(누적 기준) '+f(r.mult_raw,2)+'배';td(tr,f(r.pos,2));td(tr,r.cap_eok==null?'확인불가':Number(r.cap_eok).toLocaleString('ko-KR',{maximumFractionDigits:0}));td(tr,f(r.total,1))}
+function draw(){var tb=$('tb');tb.textContent='';rows.slice(0,shown).forEach(function(r){var tr=document.createElement('tr');fmtRow(tr,r);tb.appendChild(tr);
+var cr=null;function openC(){var d=document.createElement('tr');d.className='crow';var c=document.createElement('td');c.colSpan=10;var h=document.createElement('div');h.className='sub';h.textContent=r.name+' 일봉 · 주황 20일선 · 보라 60일선'+(M.phase==='intraday'?' · 마지막 봉은 장중 잠정치':'');var b=document.createElement('div');b.className='cbox ph';b.textContent='차트 그리는 중…';var w=document.createElement('div');w.className='cwrap';w.appendChild(h);w.appendChild(b);c.appendChild(w);d.appendChild(c);tr.after(d);cr=d;setTimeout(function(){if(!b.isConnected)return;b.textContent='';b.className='cbox';drawChart(b,r)},40)}
+tr.onclick=function(){if(cr){cr.remove();cr=null}else openC()};openC()});
+$('cnt').textContent='(통과 '+rows.length+'개, 추세 유지 종목 먼저, 그 안에서 거래대금 큰 순 · 참고점수는 정렬에 쓰지 않음 · 일봉 차트는 기본으로 펼쳐지며 행을 누르면 접힙니다)';$('empty').hidden=rows.length>0;
 var b=$('more');if(rows.length>M.show){b.hidden=false;b.textContent=shown>=rows.length?'상위 '+M.show+'개만 보기':'전체 '+rows.length+'개 보기 (CSV에도 전체가 있습니다)'}else b.hidden=true}
 $('more').onclick=function(){shown=shown>=rows.length?M.show:rows.length;draw()};draw();
 if(rows.length){$('topc').hidden=false;rows.slice(0,5).forEach(function(r){var tr=document.createElement('tr');td(tr,String(r.rank));td(tr,r.name);[r.s_mult,r.s_pos,r.s_chg,r.s_turn,r.s_trend,r.total].forEach(function(v){td(tr,f(v,1))});var w=td(tr,r.weak);w.style.textAlign='left';$('tt').appendChild(tr)});
 $('extc').hidden=false;rows.forEach(function(r){var tr=document.createElement('tr');td(tr,r.name);td(tr,r.bull?'양봉':'음봉·보합');td(tr,f(r.drawdown,2)+'%');td(tr,f(r.wick,1)+'%');td(tr,f(r.vol_mult,2)+'배');td(tr,f(r.med_mult,2)+'배');td(tr,r.from_h52==null?(r.h52_note||'확인불가'):f(r.from_h52,2,true)+'%'+(r.h52_note?' ('+r.h52_note+')':''));td(tr,f(r.ret5,2,true)+'%');td(tr,r.above_ma20?'위':'아래');td(tr,f(r.turn,2)+'%');td(tr,r.status);$('et').appendChild(tr)})}
 if(D.relax){var c=$('relax');c.hidden=false;var h=document.createElement('h2');h.textContent='통과 종목이 0~1개일 때: 가장 많이 탈락시킨 조건과 완화 결과';c.appendChild(h);
 var p=document.createElement('div');p.textContent='가장 많이 탈락시킨 조건: '+(D.relax.worst||'확인불가');c.appendChild(p);
-Object.keys(D.relax.alt).forEach(function(k){var g=document.createElement('div');g.className='mini';g.style.marginTop='8px';var a=D.relax.alt[k];g.textContent=k+' → 추가로 통과 '+a.length+'개'+(a.length?': '+a.map(function(x){return x.name+'(배수 '+f(x.mult,2)+', 종가 위치 '+f(x.pos,2)+', 총점 '+f(x.total,1)+')'}).join(', '):'');c.appendChild(g)})}
+Object.keys(D.relax.alt).forEach(function(k){var g=document.createElement('div');g.className='mini';g.style.marginTop='8px';var a=D.relax.alt[k];g.textContent=k+' → 추가로 통과 '+a.length+'개'+(a.length?': '+a.map(function(x){return x.name+'(배수 '+f(x.mult,2)+', 종가 위치 '+f(x.pos,2)+', 참고점수 '+f(x.total,1)+')'}).join(', '):'');c.appendChild(g)})}
 ['1. 필수 조건: 거래대금 300억 이상(KRX 일봉), 시가총액 기준 이상, 최근 거래일 20일 이상, 주가 1,000원 이상, 제외 종목 아님, 거래대금 ≥ 20일 평균의 2배, 종가 위치 0.7 이상',
 '20일 평균 = 당일을 제외한 직전 20거래일 평균. 종가 위치 = (현재가-저가)/(고가-저가), 고가=저가이면 1.0. 현재가는 장중에는 조회 시점 가격, 마감 후·휴장 시에는 종가',
-'거래대금 배수 25점: 2배=10점, 10배 이상=25점, 사이는 비례',
-'종가 위치 20점: 0.7=10점, 1.0=20점, 사이는 비례. 윗꼬리 비율 (고가-max(시가,현재가))/(고가-저가)가 30% 초과면 5점 감점(최저 0점)',
+'거래대금 배수 25점: 2~4배=25점, 4배 초과는 과열로 보고 10배에서 10점까지 비례 감소(가정입니다. 과거 시험에서 급증이 클수록 이후 성과가 나빴습니다)',
+'종가 위치 20점: 0.7=10점, 1.0=20점, 사이는 비례. 0.7 미만은 0.0=0점에서 0.7=10점까지 비례(필수 조건이 아니므로 낮을수록 순위에서 밀림). 윗꼬리 비율 (고가-max(시가,현재가))/(고가-저가)가 30% 초과면 5점 감점(최저 0점)',
 '등락률 20점: +1%~+6%=20점, +0.5%~+1%=13점, 0~+0.5%=7점, 하락=0점. +6% 초과는 초과분 1%p당 2점 감점(최저 0점)',
 '회전율(거래대금/시가총액) 15점: 1%=0점, 5% 이상=15점, 사이는 비례. 30% 초과는 과열로 보고 10점 감점(최저 0점)',
 '추세 위치 20점: 현재가가 20일선 위=10점(20일선 = 직전 19거래일 종가와 현재가의 평균), 최근 5거래일 상승률(현재가/5거래일 전 종가) +20% 이하=10점',
-'점수식은 임의로 정한 값이며 가중치 합계는 100점입니다. 표시·정렬은 총점 순, 동점이면 거래대금 배수가 큰 쪽']
+'추세 유지(참고 표시, 점수에는 반영하지 않음): 현재가 > 20일선 > 60일선이고 60일선이 5거래일 전보다 높음. 일봉이 65개 미만이면 판단불가. 이 표시의 유효성은 검증되지 않았습니다',
+'참고점수는 임의로 정한 값이며 가중치 합계는 100점입니다. 어떤 점수도 수익과의 관계를 검증하지 않았고, 순위 정렬에는 쓰지 않습니다. 표시·정렬은 추세 유지 종목 먼저, 그 안에서 거래대금이 큰 순서입니다']
 .forEach(function(t){var l=document.createElement('li');l.textContent=t;$('rules').appendChild(l)});
 D.not_checked.forEach(function(t){var l=document.createElement('li');l.textContent=t;$('nc').appendChild(l)});
 }
-if(location.protocol.indexOf('http')===0){fetch('screen.json?ts='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).catch(function(){return null}).then(function(j){render(j||EMBED)})}else{render(EMBED)}
+if(location.protocol.indexOf('http')===0){fetch('screen.json?ts='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).catch(function(){return null}).then(function(j){render(j||EMBED,!!(j&&j.meta&&j.meta.generated!==EMBED.meta.generated))})}else{render(EMBED)}
 </script></body></html>
 '''
 
