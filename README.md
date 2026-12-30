@@ -70,3 +70,8 @@ The PC must be on and logged in at those times. A run is skipped if the PC is of
 - Intraday: the multiple is scaled by an assumed cumulative-volume profile (INTRADAY_PROFILE in screener.py, rough values, not measured). Hover the multiple (marked *) to see the raw value. `--no-adjust` turns it off. Below about 09:35 the scaling is not meaningful.
 - Condition 1 (300 eok) is still raw cumulative value, so it is stricter in the morning.
 - A notice at the top says the list is a watch list and is not validated as an entry signal.
+
+## If git push is rejected ("fetch first")
+The remote has commits this PC does not have (for example files added on the GitHub website). In the repo folder run `git pull --rebase` and then `git push`. auto_run.bat and publish.bat now run `git pull --rebase --autostash -X theirs` before pushing (on a conflict, the newly generated files win). If the pull itself fails, run `git status` and read the message.
+
+If git says "cannot pull with rebase: You have unstaged changes", you overwrote tracked files (screener.py, README.md ...) and have not committed them. Run `git add .`, `git commit -m "update code"`, then `git pull --rebase` and `git push`. The .bat files now use --autostash so this no longer blocks them.

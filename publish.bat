@@ -17,6 +17,12 @@ if errorlevel 1 (
   echo Nothing new to commit, or the commit failed. See the message above.
   goto :end
 )
+git pull --rebase --autostash -X theirs
+if errorlevel 1 (
+  git rebase --abort
+  echo Pull failed. Run git status and check the message above.
+  goto :end
+)
 git push
 if errorlevel 1 (
   echo Push failed. Check your network and GitHub login.
